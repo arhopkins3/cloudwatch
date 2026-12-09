@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Node
+node_modules/
+frontend/dist/
+
+# Local data (SQLite, token cache, saved resource states) - never commit
+data/
+*.db
+token_cache.json
+sp_credentials.json
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

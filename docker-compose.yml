@@ -1,0 +1,10 @@
+services:
+  cloudwatch:
+    build: .
+    image: cloudwatch:local
+    # Published on loopback only: the container holds a token that can stop your Azure estate.
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
