@@ -64,7 +64,9 @@ resources
     'agentPoolCount', array_length(properties.agentPoolProfiles),
     'vmSize', tostring(properties.hardwareProfile.vmSize),
     'osType', tostring(properties.storageProfile.osDisk.osType),
-    'bypassPauseOnlyPolicies', properties.bypassPauseOnlyPolicies)
+    'bypassPauseOnlyPolicies', properties.bypassPauseOnlyPolicies,
+    'hostNames', properties.hostNames,
+    'hostNameSslStates', properties.hostNameSslStates)
 | project id, name, type, resourceGroup, subscriptionId, location, kind, sku, tags, f
 """
 

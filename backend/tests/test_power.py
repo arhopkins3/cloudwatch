@@ -149,3 +149,40 @@ def test_refresh_live_updates_facts(fake_arm):
     assert power.assess(ctx.get(pg.id), ctx).state == "stopped"
     vm = {"properties": {"hardwareProfile": {"vmSize": "Standard_B2s"}, "instanceView": {"statuses": [{"code": "ProvisioningState/succeeded"}, {"code": "PowerState/deallocated"}]}}}
     assert power.extract_facts(vm) == {"powerState": "PowerState/deallocated", "vmSize": "Standard_B2s", "hasIpConfiguration": False} or power.extract_facts(vm)["powerState"] == "PowerState/deallocated"
+
+
+def test_app_service_plan_handles_custom_domain_tls(fake_arm):
+    """Free tier refuses SNI TLS on custom hostnames (and may refuse the hostname): switch off, remove, restore."""
+    ArmError = power.ArmError  # same class object as the handler catches (conftest reloads modules per test)
+    db.init()
+    plan_id = f"{RG}/providers/Microsoft.Web/serverfarms/rc-plan".lower()
+    other_rg = f"{SUB}/resourcegroups/momentum-rg"
+    plan = res("Microsoft.Web/serverfarms", "rc-plan", sku={"name": "B1", "tier": "Basic", "capacity": 1}, kind="linux")
+    site_facts = {"state": "Running", "serverFarmId": plan_id, "hostNames": ["momentum.example.com", "m.azurewebsites.net"],
+                  "hostNameSslStates": [{"name": "momentum.example.com", "sslState": "SniEnabled", "thumbprint": "ABC", "hostType": "Standard"},
+                                        {"name": "m.azurewebsites.net", "sslState": "Disabled", "hostType": "Standard"}]}
+    momentum = res("Microsoft.Web/sites", "m", site_facts, kind="app,linux", rg=other_rg)
+    ctx = Context({plan.id: plan, momentum.id: momentum})
+    items = power.build_plan("stop", [plan], ctx)  # scope is only the plan's RG
+    w = " ".join(items[0].warnings)
+    assert "TLS on momentum.example.com will be switched off" in w and "outside this scope" in w
+
+    site_body = {"id": momentum.id, "name": "m", "location": "uksouth", "tags": {}, "properties": site_facts}
+    fake_arm.gets[plan_id] = {"location": "uksouth", "kind": "linux", "sku": {"name": "B1", "tier": "Basic", "size": "B1", "family": "B", "capacity": 1}, "properties": {"reserved": True}}
+    fake_arm.gets[f"{plan_id}/sites"] = [site_body]
+    fake_arm.gets[f"{momentum.id}/hostnamebindings/momentum.example.com"] = {"properties": {"hostNameType": "Verified"}}
+    fake_arm.fail_once[plan_id] = ArmError("HTTP 400: Cannot update the site with hostname 'momentum.example.com' because custom domains are not allowed", 400)
+    saved = power.handler_for(plan).stop(plan, fake_arm, ctx, lambda m: None)
+    verbs = [(c[0], c[1].split("/providers/")[-1], (c[3] or {}).get("properties") if isinstance(c[3], dict) else None) for c in fake_arm.calls if c[0] in ("PUT", "DELETE")]
+    assert verbs[0][0] == "PUT" and verbs[0][1].endswith("/sites/m") and verbs[0][2]["hostNameSslStates"][0]["sslState"] == "Disabled"
+    assert verbs[1][0] == "PUT" and verbs[1][1].endswith("/serverfarms/rc-plan")        # first attempt, refused
+    assert verbs[2][0] == "DELETE" and verbs[2][1].lower().endswith("/hostnamebindings/momentum.example.com")
+    assert verbs[3][0] == "PUT" and verbs[3][1].endswith("/serverfarms/rc-plan") and verbs[3][2] is not None  # retry succeeds
+    assert saved["tls"][0]["states"][0]["thumbprint"] == "ABC" and saved["removed_bindings"][0]["host"] == "momentum.example.com"
+
+    fake_arm.calls.clear()
+    power.handler_for(plan).start(plan, fake_arm, ctx, saved, lambda m: None)
+    verbs = [(c[0], c[1].split("/providers/")[-1], c[3]) for c in fake_arm.calls if c[0] == "PUT"]
+    assert verbs[0][1].endswith("/serverfarms/rc-plan") and verbs[0][2]["sku"]["name"] == "B1"
+    assert verbs[1][1].lower().endswith("/hostnamebindings/momentum.example.com") and verbs[1][2]["properties"]["siteName"] == "m"
+    assert verbs[2][1].endswith("/sites/m") and verbs[2][2]["properties"]["hostNameSslStates"][0] == {"name": "momentum.example.com", "sslState": "SniEnabled", "thumbprint": "ABC", "toUpdate": True}

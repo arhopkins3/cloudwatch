@@ -94,6 +94,7 @@ class Context:
 
     def __init__(self, resources: dict[str, Resource]):
         self.resources = resources
+        self.scope_rgs: set[str] = set()
 
     def get(self, resource_id: str | None) -> Resource | None:
         return self.resources.get(resource_id.lower()) if resource_id else None
@@ -163,6 +164,7 @@ def extract_facts(body: dict[str, Any]) -> dict[str, Any]:
         "maximumElasticWorkerCount": p.get("maximumElasticWorkerCount"), "perSiteScaling": p.get("perSiteScaling"),
         "agentPoolCount": len(p["agentPoolProfiles"]) if isinstance(p.get("agentPoolProfiles"), list) else None,
         "vmSize": _dig(p, "hardwareProfile", "vmSize"), "osType": _dig(p, "storageProfile", "osDisk", "osType"),
+        "hostNames": p.get("hostNames"), "hostNameSslStates": p.get("hostNameSslStates"),
     }
     return {k: v for k, v in facts.items() if v not in (None, "", [], {})}
 
@@ -369,6 +371,21 @@ class DedicatedHost(Handler):
 
 # ---------------------------------------------------------------------- app service
 
+def _tls_hostnames(site_facts: dict[str, Any]) -> list[dict[str, Any]]:
+    """Custom hostnames whose TLS binding the Free tier refuses: [{name, sslState, thumbprint}]."""
+    out = []
+    for h in site_facts.get("hostNameSslStates") or []:
+        if not isinstance(h, dict):
+            continue
+        if str(h.get("sslState") or "Disabled") != "Disabled" and str(h.get("hostType") or "Standard") == "Standard":
+            out.append({"name": h.get("name"), "sslState": h.get("sslState"), "thumbprint": h.get("thumbprint")})
+    return out
+
+
+def _custom_hostnames(site_facts: dict[str, Any]) -> list[str]:
+    return [h for h in (site_facts.get("hostNames") or []) if isinstance(h, str) and not h.endswith(".azurewebsites.net")]
+
+
 def _plan_tier(r: Resource) -> str:
     return str(r.sku.get("tier") or r.facts.get("skuTier") or "").lower()
 
@@ -406,9 +423,22 @@ class AppServicePlan(Handler):
         return ["Free tier has a 60 CPU-minutes/day quota; apps on it may be throttled (irrelevant while stopped)"]
 
     def stop_description(self, r, ctx):
-        n = len(ctx.sites_of_plan(r.id))
-        return (f"Scale plan from {r.sku.get('name')} ×{r.sku.get('capacity') or 1} to F1 (Free); {n} app(s) on it",
+        sites = ctx.sites_of_plan(r.id)
+        return (f"Scale plan from {r.sku.get('name')} ×{r.sku.get('capacity') or 1} to F1 (Free); {len(sites)} app(s) on it",
                 "Hourly plan charge stops. Previous SKU is saved for restore")
+
+    def plan_warnings(self, r, ctx):
+        out = []
+        for site in ctx.sites_of_plan(r.id):
+            tls = _tls_hostnames(site.facts)
+            custom = _custom_hostnames(site.facts)
+            if tls:
+                out.append(f"{site.short_name}: TLS on {', '.join(h['name'] for h in tls)} will be switched off (Free tier refuses it); re-enabled on start")
+            if custom:
+                out.append(f"{site.short_name}: if the Free tier also refuses custom domains, the binding for {', '.join(custom)} is removed and re-added on start (DNS untouched)")
+            if ctx.scope_rgs and site.rg_id not in ctx.scope_rgs:
+                out.append(f"{site.short_name} (resource group {site.rg_name}) shares this plan but is outside this scope: it stays running on the Free tier (60 CPU-min/day quota)")
+        return out
 
     def start_description(self, r, ctx, saved):
         sku = (saved or {}).get("sku") or {}
@@ -426,19 +456,76 @@ class AppServicePlan(Handler):
             body["properties"]["hostingEnvironmentProfile"] = props["hostingEnvironmentProfile"]
         return body
 
+    # -- TLS bindings: the Free tier refuses SNI/IP TLS on custom hostnames, so they are
+    #    switched off (and, if Free also refuses the hostname itself, removed) before scaling,
+    #    and put back on start. DNS is never touched.
+    def _set_ssl(self, arm, site: dict[str, Any], states: list[dict[str, Any]], log):
+        body = {"location": site["location"], "tags": site.get("tags") or {},
+                "properties": {"hostNameSslStates": [{"name": st["name"], "sslState": st["sslState"], "thumbprint": st.get("thumbprint"), "toUpdate": True} for st in states]}}
+        arm.put(site["id"], self.api, body)
+
+    def _is_hostname_error(self, e: ArmError) -> bool:
+        m = str(e).lower()
+        return "hostname" in m or "host name" in m or "custom domain" in m
+
     def stop(self, r, arm, ctx, log):
         current = arm.get(r.id, self.api)
         props = current.get("properties") or {}
-        saved = {
+        saved: dict[str, Any] = {
             "sku": current.get("sku"),
             "properties": {k: props.get(k) for k in ("perSiteScaling", "elasticScaleEnabled", "maximumElasticWorkerCount", "zoneRedundant")},
+            "tls": [], "removed_bindings": [],
         }
         log(f"Saving current SKU {saved['sku']} for {r.short_name}")
+        sites = arm.list_all(f"{r.id}/sites", self.api)
+        # 1. switch off TLS on custom hostnames
+        for site in sites:
+            tls = _tls_hostnames(site.get("properties") or {})
+            if tls:
+                log(f"Disabling TLS on {site['name']}: {', '.join(t['name'] for t in tls)} (saved for restore)")
+                self._set_ssl(arm, site, [{"name": t["name"], "sslState": "Disabled", "thumbprint": None} for t in tls], log)
+                saved["tls"].append({"site_id": site["id"], "location": site["location"], "tags": site.get("tags") or {}, "states": tls})
         body = self._put_body(current, dict(self.FREE_SKU), {"perSiteScaling": False, "elasticScaleEnabled": False,
                                                             "maximumElasticWorkerCount": 1, "zoneRedundant": False})
         log("Scaling plan to F1 (Free)")
-        arm.put(r.id, self.api, body)
+        try:
+            arm.put(r.id, self.api, body)
+            return saved
+        except ArmError as e:
+            if not self._is_hostname_error(e):
+                self._restore_bindings(arm, saved, log)
+                raise
+            log(f"Free tier refused the custom hostnames ({str(e)[:160]}…); removing their bindings (DNS untouched)")
+        # 2. remove custom hostname bindings and retry
+        for site in sites:
+            for host in _custom_hostnames(site.get("properties") or {}):
+                binding = arm.get(f"{site['id']}/hostNameBindings/{host}", self.api)
+                bp = binding.get("properties") or {}
+                saved["removed_bindings"].append({"site_id": site["id"], "site_name": site["name"], "host": host,
+                                                  "properties": {k: bp.get(k) for k in ("hostNameType", "customHostNameDnsRecordType", "azureResourceType", "azureResourceName")}})
+                log(f"Removing hostname binding {host} from {site['name']}")
+                arm.request("DELETE", f"{site['id']}/hostNameBindings/{host}", self.api)
+        try:
+            arm.put(r.id, self.api, body)
+        except ArmError:
+            self._restore_bindings(arm, saved, log)
+            raise
         return saved
+
+    def _restore_bindings(self, arm, saved: dict[str, Any], log):
+        for b in saved.get("removed_bindings") or []:
+            try:
+                log(f"Re-adding hostname {b['host']} to {b['site_name']}")
+                arm.put(f"{b['site_id']}/hostNameBindings/{b['host']}", self.api,
+                        {"properties": {"siteName": b["site_name"], **{k: v for k, v in (b.get("properties") or {}).items() if v}}})
+            except ArmError as e:
+                log(f"Could not re-add hostname {b['host']}: {e}")
+        for t in saved.get("tls") or []:
+            try:
+                log(f"Re-enabling TLS on {t['site_id'].rsplit('/', 1)[-1]}: {', '.join(s['name'] for s in t['states'])}")
+                self._set_ssl(arm, {"id": t["site_id"], "location": t["location"], "tags": t.get("tags") or {}}, t["states"], log)
+            except ArmError as e:
+                log(f"Could not re-enable TLS: {e} (the certificate may need re-binding in the portal)")
 
     def start(self, r, arm, ctx, saved, log):
         if not saved or not saved.get("sku"):
@@ -447,6 +534,7 @@ class AppServicePlan(Handler):
         override = {k: v for k, v in (saved.get("properties") or {}).items() if v is not None}
         log(f"Restoring plan SKU to {saved['sku']}")
         arm.put(r.id, self.api, self._put_body(current, saved["sku"], override))
+        self._restore_bindings(arm, saved, log)
 
 
 class WebSite(SimplePostHandler):
@@ -1156,6 +1244,7 @@ def saved_state_for(resource_id: str) -> dict[str, Any] | None:
 def build_plan(action: str, resources: list[Resource], ctx: Context, arm: ArmClient | None = None) -> list[PlanItem]:
     """Describe exactly what stop/start would do to each resource. Reads nothing destructive."""
     items: list[PlanItem] = []
+    ctx.scope_rgs = {r.rg_id for r in resources}
     for r in resources:
         h = handler_for(r)
         if h.category != CONTROLLABLE:
@@ -1183,7 +1272,7 @@ def build_plan(action: str, resources: list[Resource], ctx: Context, arm: ArmCli
                 items.append(PlanItem(r.id, r.short_name, r.type, h.label, "skip", state, "Already stopped", "No change", order=h.stop_order, has_saved_state=saved is not None))
                 continue
             desc, effect = h.stop_description(r, ctx)
-            warnings = []
+            warnings = list(getattr(h, "plan_warnings", lambda r, c: [])(r, ctx))
             if state in ("unknown", "transitioning"):
                 warnings.append(f"Current state is {state}; the action will still be attempted")
             items.append(PlanItem(r.id, r.short_name, r.type, h.label, "stop", state, desc, effect, warnings, h.residual(r, ctx), h.stop_order, saved is not None))
