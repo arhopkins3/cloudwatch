@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../api'
-import type { AppCard, Job, Overview as OverviewData, RgCard } from '../types'
+import type { AppCard, AuthStatus, Job, Overview as OverviewData, RgCard } from '../types'
+import { TenantSignInModal } from '../components/TenantSignInModal'
 import { fmtDate, fmtDateTime, moneySum, moneyText, PERIODS, primaryCurrency } from '../format'
 import { DailyStacked } from '../charts/DailyStacked'
 import { RankedBars } from '../charts/RankedBars'
@@ -23,12 +24,16 @@ export function Overview() {
   const [form, setForm] = useState<{ open: boolean; preselect?: string[] }>({ open: false })
   const [power, setPower] = useState<{ action: 'stop' | 'start'; label: string; rgs: string[] } | null>(null)
   const [lastRefresh, setLastRefresh] = useState<Job | null>(null)
+  const [authInfo, setAuthInfo] = useState<AuthStatus | null>(null)
+  const [tenantLogin, setTenantLogin] = useState<{ id: string; name: string } | null>(null)
   const nav = useNavigate()
 
   const load = () => {
     api.overview(period).then((d) => { setData(d); setErr(null) }).catch((e) => setErr(e.message))
     api.jobs.list(10).then((js) => setLastRefresh(js.find((j) => j.kind === 'refresh') ?? null)).catch(() => undefined)
+    api.auth.status().then(setAuthInfo).catch(() => undefined)
   }
+  const blockedTenants = Object.entries(authInfo?.tenant_access ?? {}).filter(([, v]) => v.error)
   useEffect(() => { load() }, [period])
   useEffect(() => {
     const h = () => load()
@@ -59,6 +64,10 @@ export function Overview() {
         </div>
       </div>
 
+      {blockedTenants.map(([id, t]) => (
+        <div key={id} style={{ marginBottom: 12 }}><Alert kind="warn"><b>Tenant {t.name} could not be read.</b> {t.error}
+          <div style={{ marginTop: 8 }}><button className="btn sm primary" onClick={() => setTenantLogin({ id, name: t.name })}>Sign in to {t.name}</button></div></Alert></div>
+      ))}
       {lastRefresh?.status === 'failed' && (
         <div style={{ marginBottom: 12 }}><Alert kind="error"><b>The last refresh failed.</b> Nothing was loaded from Azure. Full log under <Link to="/jobs">Activity</Link>.
           <div className="log" style={{ marginTop: 8, maxHeight: 160 }}>{lastRefresh.log.slice(-6).map((l, i) => <div key={i}>{l.m}</div>)}</div></Alert></div>
@@ -114,6 +123,7 @@ export function Overview() {
       </section>
 
       {form.open && <AppFormModal preselect={form.preselect} onClose={() => setForm({ open: false })} onSaved={(app) => { setForm({ open: false }); nav(`/apps/${app.id}`) }} />}
+      {tenantLogin && <TenantSignInModal tenantId={tenantLogin.id} tenantName={tenantLogin.name} onClose={() => setTenantLogin(null)} onDone={async () => { await api.refresh('all'); load() }} />}
       {power && <PlanModal action={power.action} label={power.label} resourceGroups={power.rgs} onClose={() => setPower(null)} onFinished={load} />}
     </>
   )

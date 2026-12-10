@@ -91,13 +91,16 @@ class Inventory:
                     "ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name, default_domain=excluded.default_domain",
                     (tid, t.get("displayName"), t.get("defaultDomain")),
                 )
+        access: dict[str, dict[str, Any]] = {}
         for t in tenants:
             tid = t["tenantId"]
             try:
                 subs = self.arm.list_all("/subscriptions", "2022-12-01", tenant=tid)
             except Exception as e:  # a guest tenant may refuse this account; keep going
                 log(f"Tenant {t.get('displayName') or tid}: could not list subscriptions ({e})")
+                access[tid] = {"name": t.get("displayName") or t.get("defaultDomain") or tid, "error": str(e)}
                 continue
+            access[tid] = {"name": t.get("displayName") or t.get("defaultDomain") or tid, "error": None, "subscriptions": len(subs)}
             for s in subs:
                 found.append({"id": s["subscriptionId"], "name": s["displayName"], "tenant_id": tid, "state": s.get("state")})
         with db.connect() as c:
@@ -107,7 +110,10 @@ class Inventory:
                     "ON CONFLICT(id) DO UPDATE SET name=excluded.name, tenant_id=excluded.tenant_id, state=excluded.state, last_seen=excluded.last_seen",
                     (s["id"].lower(), s["name"], s["tenant_id"], s["state"], db.now_iso()),
                 )
+        db.set_setting("tenant_access", access)
         log(f"Found {len(found)} subscription(s) across {len(tenants)} tenant(s)")
+        if not found and any(a.get("error") for a in access.values()):
+            log("No subscription could be read. Use 'Sign in to tenant' on the Overview to grant access to a tenant, then refresh again.")
         return found
 
     # ------------------------------------------------------------------ resource graph

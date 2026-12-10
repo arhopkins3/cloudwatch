@@ -6,6 +6,8 @@ export interface AuthStatus {
   account: string | null
   home_tenant: string | null
   cli_available: boolean
+  tenant_errors?: Record<string, string>
+  tenant_access?: Record<string, { name: string; error: string | null; subscriptions?: number }>
 }
 
 export interface StateSummary {

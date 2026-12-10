@@ -55,6 +55,7 @@ class AuthManager:
         self._sp_tokens: dict[str, tuple[str, float]] = {}
         self._cli_tokens: dict[str, tuple[str, float]] = {}
         self._flows: dict[str, DeviceFlow] = {}
+        self.tenant_errors: dict[str, str] = {}
         self._restore_session()
 
     # ------------------------------------------------------------------ cache
@@ -152,7 +153,11 @@ class AuthManager:
                 accounts = app.get_accounts()
                 self._account = accounts[0] if accounts else None
                 claims = result.get("id_token_claims") or {}
-                self._home_tenant = claims.get("tid")
+                if not self._home_tenant or df.tenant == "organizations":
+                    self._home_tenant = claims.get("tid")
+                if df.tenant != "organizations":
+                    self.tenant_errors.pop(df.tenant, None)
+                    self.tenant_errors.pop(claims.get("tid") or "", None)
                 self.method = "device"
                 self._save_cache()
                 self._write_session({"home_tenant": self._home_tenant})
@@ -228,11 +233,17 @@ class AuthManager:
         tenant = tenant or self._home_tenant or "organizations"
         if self.method == "device":
             app = self._public_app(tenant)
-            result = app.acquire_token_silent(scopes=[config.ARM_SCOPE], account=self._account)
+            result = app.acquire_token_silent_with_error(scopes=[config.ARM_SCOPE], account=self._account)
             self._save_cache()
             if not result or "access_token" not in result:
-                detail = (result or {}).get("error_description", "") if isinstance(result, dict) else ""
-                raise AuthError(f"Could not get a token for tenant {tenant}. {detail}".strip())
+                detail = ""
+                if isinstance(result, dict):
+                    detail = result.get("error_description") or result.get("error") or ""
+                    detail = detail.split("Trace ID")[0].strip()
+                msg = f"Could not get a token for tenant {tenant}: {detail or 'no cached token and silent refresh failed'}"
+                self.tenant_errors[tenant] = msg
+                raise AuthError(msg + ". Sign in to this tenant to grant access.")
+            self.tenant_errors.pop(tenant, None)
             return result["access_token"]
         if self.method == "service_principal":
             assert self._sp
@@ -263,6 +274,7 @@ class AuthManager:
             "account": (self._account or {}).get("username") if self.method == "device" else (self._sp or {}).get("client_id") if self.method == "service_principal" else "azure-cli",
             "home_tenant": self._home_tenant,
             "cli_available": shutil.which("az") is not None,
+            "tenant_errors": dict(self.tenant_errors),
         }
 
     def logout(self) -> None:

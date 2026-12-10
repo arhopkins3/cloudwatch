@@ -62,7 +62,9 @@ class DeviceBody(BaseModel):
 
 @router.get("/auth/status")
 def auth_status() -> dict[str, Any]:
-    return auth.status()
+    st = auth.status()
+    st["tenant_access"] = db.get_setting("tenant_access", {})
+    return st
 
 
 @router.post("/auth/device/start")
