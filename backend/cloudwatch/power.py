@@ -1251,6 +1251,9 @@ def build_plan(action: str, resources: list[Resource], ctx: Context, arm: ArmCli
             continue
         if arm is not None:
             refresh_live(r, arm)
+            if isinstance(h, AppServicePlan):
+                for site in ctx.sites_of_plan(r.id):  # sibling apps, in scope or not: their hostnames decide the warnings
+                    refresh_live(site, arm)
         ok, why = h.can_stop(r, ctx)
         state, detail = h.state(r, ctx)
         if arm is not None and (state == "unknown" or isinstance(h, ScaleSet)):
