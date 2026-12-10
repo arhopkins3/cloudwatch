@@ -70,7 +70,7 @@ class ArmClient:
         params: dict[str, Any] | None = None,
         tenant: str | None = None,
         wait: bool = True,
-        max_retries: int = 6,
+        max_retries: int = 8,
     ) -> Any:
         """Send one ARM request. Follows long-running operations when wait=True."""
         if path.startswith("http"):
@@ -89,7 +89,7 @@ class ArmClient:
             if resp.status_code == 429 or (resp.status_code >= 500 and attempt <= max_retries):
                 if attempt > max_retries:
                     raise _error_from_response(resp)
-                delay = self._retry_after(resp) or min(2 ** attempt, 60)
+                delay = (self._retry_after(resp) or min(2 ** attempt, 60)) + 1
                 time.sleep(delay)
                 continue
             break
@@ -106,15 +106,16 @@ class ArmClient:
 
     @staticmethod
     def _retry_after(resp: httpx.Response) -> float | None:
-        for h in ("Retry-After", "x-ms-ratelimit-microsoft.costmanagement-entity-retry-after",
-                  "x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after"):
-            v = resp.headers.get(h)
-            if v:
+        """Honour Retry-After and every Cost Management quota header (entity, tenant, clienttype, qpu...)."""
+        best: float | None = None
+        for h, v in resp.headers.items():
+            hl = h.lower()
+            if hl == "retry-after" or (hl.startswith("x-ms-ratelimit-microsoft.costmanagement-") and hl.endswith("-retry-after")):
                 try:
-                    return float(v)
+                    best = max(best or 0.0, float(v))
                 except ValueError:
                     pass
-        return None
+        return best
 
     def _wait_lro(self, resp: httpx.Response, tenant: str | None, timeout: float = 45 * 60) -> Any:
         poll_url = resp.headers.get("Azure-AsyncOperation") or resp.headers.get("Location")

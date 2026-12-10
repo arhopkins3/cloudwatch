@@ -76,13 +76,30 @@ class AuthManager:
         except OSError:
             pass
 
+    def _session_path(self):
+        return config.data_dir() / "session.json"
+
+    def _read_session(self) -> dict[str, Any]:
+        try:
+            return json.loads(self._session_path().read_text())
+        except Exception:
+            return {}
+
+    def _write_session(self, data: dict[str, Any]) -> None:
+        p = self._session_path()
+        p.write_text(json.dumps(data))
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+
     def _restore_session(self) -> None:
         """Pick up a previous device-code sign-in or remembered service principal."""
         app = self._public_app("organizations")
         accounts = app.get_accounts()
         if accounts:
             self._account = accounts[0]
-            self._home_tenant = accounts[0].get("realm") or accounts[0].get("home_account_id", "").split(".")[-1]
+            self._home_tenant = self._read_session().get("home_tenant") or accounts[0].get("home_account_id", "").split(".")[-1] or None
             self.method = "device"
             return
         spp = config.sp_credentials_path()
@@ -138,6 +155,7 @@ class AuthManager:
                 self._home_tenant = claims.get("tid")
                 self.method = "device"
                 self._save_cache()
+                self._write_session({"home_tenant": self._home_tenant})
             df.status, df.result = "complete", {"username": (self._account or {}).get("username")}
         else:
             df.status = "error"
@@ -260,7 +278,7 @@ class AuthManager:
             self._cli_tokens.clear()
             self.method = None
             self._home_tenant = None
-            for p in (config.token_cache_path(), config.sp_credentials_path()):
+            for p in (config.token_cache_path(), config.sp_credentials_path(), self._session_path()):
                 if p.exists():
                     p.unlink()
             self._cache = msal.SerializableTokenCache()

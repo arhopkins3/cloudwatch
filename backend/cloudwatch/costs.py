@@ -7,6 +7,7 @@ accrued, per resource, per day, in the billing currency of each subscription.
 
 from __future__ import annotations
 
+import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -94,7 +95,9 @@ class CostService:
     def refresh_all(self, log=print) -> None:
         with db.connect() as c:
             subs = db.rows(c, "SELECT id, name FROM subscriptions WHERE enabled=1 AND (state IS NULL OR state='Enabled')")
-        for s in subs:
+        for i, s in enumerate(subs):
+            if i:
+                time.sleep(3)  # Cost Management client-type quota is a handful of queries per 10 s
             log(f"Querying costs for {s['name']}…")
             self.refresh_subscription(s["id"], log=log)
 

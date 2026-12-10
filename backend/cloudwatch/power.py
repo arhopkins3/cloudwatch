@@ -146,10 +146,10 @@ class Handler:
         return [self.passive_note] if self.passive_note else []
 
     def stop_description(self, r: Resource, ctx: Context) -> tuple[str, str]:
-        return ("Stop", "Compute billing stops")
+        return (f"Stop {self.label.lower()}", "Compute billing stops")
 
     def start_description(self, r: Resource, ctx: Context, saved: dict | None) -> tuple[str, str]:
-        return ("Start", "Compute billing resumes")
+        return (f"Start {self.label.lower()}", "Compute billing resumes")
 
     def stop(self, r: Resource, arm: ArmClient, ctx: Context, log: Callable[[str], None]) -> dict[str, Any]:
         raise NotImplementedError
@@ -477,12 +477,10 @@ class SqlDatabase(Handler):
         tier = str(r.sku.get("tier", "")).lower()
         if tier == "hyperscale" and not self._is_serverless(r):
             return False, "Hyperscale cannot be converted to serverless auto-pause from here"
-        if self._is_serverless(r):
-            delay = r.facts.get("autoPauseDelay")
-            if delay in (None, -1) or saved_state_for(r.id):
-                return True, None
-            return False, f"Already serverless with auto-pause after {delay} min idle; nothing to switch"
         return True, None
+
+    def _auto_pauses(self, r):
+        return self._is_serverless(r) and r.facts.get("autoPauseDelay") not in (None, -1)
 
     def state(self, r, ctx):
         if self._is_master(r):
@@ -496,7 +494,7 @@ class SqlDatabase(Handler):
             delay = r.facts.get("autoPauseDelay")
             if delay in (None, -1):
                 return "running", "Serverless but auto-pause is disabled"
-            return "running", f"Online; auto-pauses after {delay} min idle"
+            return "running", f"Online and billing; pauses itself after {delay} min with no connections"
         return _map_state(status, ("Online",), ("Paused",), ("Scaling", "Creating", "Resuming"))
 
     def residual(self, r, ctx):
@@ -506,10 +504,14 @@ class SqlDatabase(Handler):
     def stop_description(self, r, ctx):
         if self._is_dw(r):
             return ("Pause dedicated SQL pool", "Compute billing stops; storage keeps billing")
+        if self._auto_pauses(r):
+            delay = r.facts.get("autoPauseDelay")
+            return (f"No call needed: serverless database pauses itself {delay} min after its last connection, once the apps that use it are stopped",
+                    "Compute billing stops when it pauses; it is Online now because something is still connecting")
         if self._is_serverless(r):
             return ("Enable auto-pause (60 min idle) on serverless database", "Compute billing stops once idle")
         return (f"Convert {r.sku.get('name')} ({r.sku.get('tier')}) to serverless GP_S_Gen5 1 vCore with 60-min auto-pause",
-                "Compute bills only while in use and stops when idle. Original SKU saved for restore")
+                "Zero compute charge while paused; while active it bills per vCore-second instead of the flat tier price. Original SKU saved for restore")
 
     def start_description(self, r, ctx, saved):
         if self._is_dw(r):
@@ -528,6 +530,9 @@ class SqlDatabase(Handler):
         props = current.get("properties") or {}
         saved = {"sku": current.get("sku"),
                  "properties": {k: props.get(k) for k in ("autoPauseDelay", "minCapacity", "readScale", "zoneRedundant", "licenseType", "highAvailabilityReplicaCount")}}
+        if self._auto_pauses(r):
+            log(f"Serverless with auto-pause after {props.get('autoPauseDelay')} min: nothing to call; it pauses once its clients disconnect")
+            return saved
         if self._is_serverless(r):
             log("Enabling auto-pause after 60 minutes idle")
             arm.patch(r.id, self.api, {"properties": {"autoPauseDelay": 60}})
@@ -542,8 +547,8 @@ class SqlDatabase(Handler):
             log("Resuming dedicated SQL pool")
             arm.post(f"{r.id}/resume", self.api)
             return
-        if not saved or not saved.get("sku"):
-            log("No saved SKU: database stays serverless and resumes on first connection")
+        if not saved or not saved.get("sku") or str(saved["sku"].get("name", "")).upper().startswith(("GP_S_", "HS_S_")):
+            log("Database is serverless: no change needed, it resumes on the first connection")
             return
         props = {k: v for k, v in (saved.get("properties") or {}).items() if v is not None}
         if not str(saved["sku"].get("name", "")).upper().startswith(("GP_S_", "HS_S_")):
@@ -968,6 +973,8 @@ class UsageBilled(Handler):
         "microsoft.eventgrid/topics", "microsoft.eventgrid/systemtopics", "microsoft.batch/batchaccounts",
         "microsoft.sql/servers", "microsoft.dbforpostgresql/servers", "microsoft.machinelearningservices/workspaces",
         "microsoft.purview/accounts", "microsoft.storagesync/storagesyncservices", "microsoft.media/mediaservices",
+        "microsoft.communication/emailservices", "microsoft.communication/emailservices/domains", "microsoft.cognitiveservices/accounts/projects",
+        "microsoft.app/jobs", "microsoft.web/sites/functions", "microsoft.network/dnszones/a", "microsoft.loadtestservice/loadtests",
     )
     label = "Usage-billed service"
     category = PASSIVE
@@ -992,6 +999,8 @@ class Free(Handler):
         "microsoft.operationalinsights/querypacks", "microsoft.servicebus/namespaces/queues", "microsoft.servicebus/namespaces/topics",
         "microsoft.eventhub/namespaces/eventhubs", "microsoft.kusto/clusters/databases", "microsoft.sql/servers/firewallrules",
         "microsoft.storage/storageaccounts/blobservices", "microsoft.network/publicipprefixes",
+        "microsoft.app/managedenvironments/managedcertificates",
+        "microsoft.web/staticsites/customdomains", "microsoft.web/sites/hostnamebindings", "microsoft.insights/diagnosticsettings",
     )
     label = "No charge"
     category = PASSIVE
