@@ -167,14 +167,19 @@ def test_app_service_plan_handles_custom_domain_tls(fake_arm):
     w = " ".join(items[0].warnings)
     assert "TLS on momentum.example.com will be switched off" in w and "outside this scope" in w
 
-    site_body = {"id": momentum.id, "name": "m", "location": "uksouth", "tags": {}, "properties": site_facts}
+    # GET {plan}/sites returns only id/kind/name/properties/type (no location or tags): the handler must GET each site in full.
+    listed_site = {"id": momentum.id, "name": "m", "kind": "app,linux", "type": "Microsoft.Web/sites", "properties": site_facts}
+    site_body = {**listed_site, "location": "uksouth", "tags": {"env": "prod"}}
     fake_arm.gets[plan_id] = {"location": "uksouth", "kind": "linux", "sku": {"name": "B1", "tier": "Basic", "size": "B1", "family": "B", "capacity": 1}, "properties": {"reserved": True}}
-    fake_arm.gets[f"{plan_id}/sites"] = [site_body]
+    fake_arm.gets[f"{plan_id}/sites"] = [listed_site]
+    fake_arm.gets[momentum.id] = site_body
     fake_arm.gets[f"{momentum.id}/hostnamebindings/momentum.example.com"] = {"properties": {"hostNameType": "Verified"}}
     fake_arm.fail_once[plan_id] = ArmError("HTTP 400: Cannot update the site with hostname 'momentum.example.com' because custom domains are not allowed", 400)
     saved = power.handler_for(plan).stop(plan, fake_arm, ctx, lambda m: None)
     verbs = [(c[0], c[1].split("/providers/")[-1], (c[3] or {}).get("properties") if isinstance(c[3], dict) else None) for c in fake_arm.calls if c[0] in ("PUT", "DELETE")]
     assert verbs[0][0] == "PUT" and verbs[0][1].endswith("/sites/m") and verbs[0][2]["hostNameSslStates"][0]["sslState"] == "Disabled"
+    site_put = next(c[3] for c in fake_arm.calls if c[0] == "PUT" and c[1].endswith("/sites/m"))
+    assert site_put["location"] == "uksouth" and site_put["tags"] == {"env": "prod"}
     assert verbs[1][0] == "PUT" and verbs[1][1].endswith("/serverfarms/rc-plan")        # first attempt, refused
     assert verbs[2][0] == "DELETE" and verbs[2][1].lower().endswith("/hostnamebindings/momentum.example.com")
     assert verbs[3][0] == "PUT" and verbs[3][1].endswith("/serverfarms/rc-plan") and verbs[3][2] is not None  # retry succeeds

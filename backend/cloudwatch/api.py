@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import traceback
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -277,8 +278,12 @@ def _power_job(job: Job, action: str, items: list[power.PlanItem], label: str) -
             power.execute_item(action, r, arm, ctx, lambda m: job.log(f"    {m}"), label)
             job.log(f"    ✓ {item.name} {action} complete")
             done.append({"resource_id": item.resource_id, "name": item.name})
-        except (ArmError, AuthError) as e:
-            job.log(f"    ✗ {item.name} failed: {e}")
+        except Exception as e:  # noqa: BLE001 - one resource's failure must not abort the rest of the job
+            if not isinstance(e, (ArmError, AuthError)):
+                job.log(f"    ✗ {item.name} failed with an unexpected error: {e!r}")
+                job.log(traceback.format_exc())
+            else:
+                job.log(f"    ✗ {item.name} failed: {e}")
             failed.append({"resource_id": item.resource_id, "name": item.name, "error": str(e)})
         if r is not None and not power.refresh_live(r, arm, lambda m: job.log(f"    {m}")):
             try:

@@ -460,6 +460,8 @@ class AppServicePlan(Handler):
     #    switched off (and, if Free also refuses the hostname itself, removed) before scaling,
     #    and put back on start. DNS is never touched.
     def _set_ssl(self, arm, site: dict[str, Any], states: list[dict[str, Any]], log):
+        if not site.get("location"):
+            site = arm.get(site["id"], self.api)
         body = {"location": site["location"], "tags": site.get("tags") or {},
                 "properties": {"hostNameSslStates": [{"name": st["name"], "sslState": st["sslState"], "thumbprint": st.get("thumbprint"), "toUpdate": True} for st in states]}}
         arm.put(site["id"], self.api, body)
@@ -477,7 +479,8 @@ class AppServicePlan(Handler):
             "tls": [], "removed_bindings": [],
         }
         log(f"Saving current SKU {saved['sku']} for {r.short_name}")
-        sites = arm.list_all(f"{r.id}/sites", self.api)
+        # The plan's site list omits location/tags, which a site PUT needs: fetch each site in full.
+        sites = [arm.get(s["id"], self.api) for s in arm.list_all(f"{r.id}/sites", self.api)]
         # 1. switch off TLS on custom hostnames
         for site in sites:
             tls = _tls_hostnames(site.get("properties") or {})
