@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../api'
-import type { AppCard, Overview as OverviewData, RgCard } from '../types'
+import type { AppCard, Job, Overview as OverviewData, RgCard } from '../types'
 import { fmtDate, fmtDateTime, moneySum, moneyText, PERIODS, primaryCurrency } from '../format'
 import { DailyStacked } from '../charts/DailyStacked'
 import { RankedBars } from '../charts/RankedBars'
@@ -22,9 +22,13 @@ export function Overview() {
   const [err, setErr] = useState<string | null>(null)
   const [form, setForm] = useState<{ open: boolean; preselect?: string[] }>({ open: false })
   const [power, setPower] = useState<{ action: 'stop' | 'start'; label: string; rgs: string[] } | null>(null)
+  const [lastRefresh, setLastRefresh] = useState<Job | null>(null)
   const nav = useNavigate()
 
-  const load = () => api.overview(period).then((d) => { setData(d); setErr(null) }).catch((e) => setErr(e.message))
+  const load = () => {
+    api.overview(period).then((d) => { setData(d); setErr(null) }).catch((e) => setErr(e.message))
+    api.jobs.list(10).then((js) => setLastRefresh(js.find((j) => j.kind === 'refresh') ?? null)).catch(() => undefined)
+  }
   useEffect(() => { load() }, [period])
   useEffect(() => {
     const h = () => load()
@@ -55,6 +59,10 @@ export function Overview() {
         </div>
       </div>
 
+      {lastRefresh?.status === 'failed' && (
+        <div style={{ marginBottom: 12 }}><Alert kind="error"><b>The last refresh failed.</b> Nothing was loaded from Azure. Full log under <Link to="/jobs">Activity</Link>.
+          <div className="log" style={{ marginTop: 8, maxHeight: 160 }}>{lastRefresh.log.slice(-6).map((l, i) => <div key={i}>{l.m}</div>)}</div></Alert></div>
+      )}
       {empty && <Alert kind="info"><b>No inventory yet.</b> Click <b>Refresh from Azure</b> in the sidebar to discover your subscriptions, resources and costs. The first cost query can take a minute per subscription.</Alert>}
       {costErrors.length > 0 && (
         <div style={{ marginTop: 12 }}><Alert kind="warn"><b>Cost data unavailable for {costErrors.length} subscription(s)</b>; their resources show no cost rather than an estimate.

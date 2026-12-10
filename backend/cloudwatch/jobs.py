@@ -19,6 +19,7 @@ class Job:
         self._log: list[dict[str, str]] = []
 
     def log(self, message: str) -> None:
+        print(f"[job {self.id}] {message}", flush=True)
         entry = {"t": db.now_iso(), "m": str(message)}
         with self._lock:
             self._log.append(entry)
