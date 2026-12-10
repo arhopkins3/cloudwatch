@@ -278,10 +278,11 @@ def _power_job(job: Job, action: str, items: list[power.PlanItem], label: str) -
         except (ArmError, AuthError) as e:
             job.log(f"    ✗ {item.name} failed: {e}")
             failed.append({"resource_id": item.resource_id, "name": item.name, "error": str(e)})
-        try:
-            inventory.refresh_resource_facts(item.resource_id, lambda m: job.log(f"    {m}"))
-        except Exception as e:  # noqa: BLE001
-            job.log(f"    (state refresh failed: {e})")
+        if r is not None and not power.refresh_live(r, arm, lambda m: job.log(f"    {m}")):
+            try:
+                inventory.refresh_resource_facts(item.resource_id, lambda m: job.log(f"    {m}"))
+            except Exception as e:  # noqa: BLE001
+                job.log(f"    (state refresh failed: {e})")
     job.log(f"Finished: {len(done)} done, {len(failed)} failed, {len(skipped)} skipped")
     return {"done": done, "failed": failed, "skipped": skipped, "action": action}
 

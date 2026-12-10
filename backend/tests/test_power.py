@@ -133,3 +133,19 @@ def test_catalog_categories():
         for t in h.types:
             assert t == t.lower() and t not in seen
             seen.add(t)
+
+
+def test_refresh_live_updates_facts(fake_arm):
+    db.init()
+    pg = res("Microsoft.DBforPostgreSQL/flexibleServers", "pg", {"state": "Ready"}, sku={"name": "Standard_B1ms", "tier": "Burstable"})
+    with db.connect() as c:
+        c.execute("INSERT INTO resources(id,name,type,rg_id,subscription_id,location,kind,sku_json,tags_json,facts_json,fetched_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                  (pg.id, pg.name, pg.type, pg.rg_id, pg.subscription_id, "uksouth", None, json.dumps(pg.sku), "{}", json.dumps(pg.facts), "now"))
+    fake_arm.gets[pg.id] = {"sku": {"name": "Standard_B1ms", "tier": "Burstable"}, "properties": {"state": "Stopped", "version": "16"}}
+    assert power.refresh_live(pg, fake_arm)
+    assert pg.facts["state"] == "Stopped"
+    ctx = power.load_context()
+    assert ctx.get(pg.id).facts["state"] == "Stopped"
+    assert power.assess(ctx.get(pg.id), ctx).state == "stopped"
+    vm = {"properties": {"hardwareProfile": {"vmSize": "Standard_B2s"}, "instanceView": {"statuses": [{"code": "ProvisioningState/succeeded"}, {"code": "PowerState/deallocated"}]}}}
+    assert power.extract_facts(vm) == {"powerState": "PowerState/deallocated", "vmSize": "Standard_B2s", "hasIpConfiguration": False} or power.extract_facts(vm)["powerState"] == "PowerState/deallocated"

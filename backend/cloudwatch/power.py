@@ -119,6 +119,77 @@ def sku_label(r: Resource) -> str | None:
     return " · ".join(parts) or None
 
 
+# ---------------------------------------------------------------------- live facts
+
+def _dig(d: Any, *path: str) -> Any:
+    for k in path:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(k)
+    return d
+
+
+def extract_facts(body: dict[str, Any]) -> dict[str, Any]:
+    """Same flat facts the Resource Graph query produces, but from a live ARM GET (no lag)."""
+    p = body.get("properties") or {}
+    sku = body.get("sku") or {}
+    power_state = None
+    for st in (_dig(p, "instanceView", "statuses") or _dig(p, "extended", "instanceView", "statuses") or []):
+        code = st.get("code", "") if isinstance(st, dict) else ""
+        if code.lower().startswith("powerstate/"):
+            power_state = code
+    if not power_state:
+        power_state = _dig(p, "extended", "instanceView", "powerState", "code")
+    ps = p.get("powerState")
+    facts = {
+        "powerState": power_state,
+        "state": p.get("state"), "status": p.get("status"), "provisioningState": p.get("provisioningState"),
+        "operationalState": p.get("operationalState"),
+        "clusterPowerState": ps.get("code") if isinstance(ps, dict) else None,
+        "powerStateStr": ps if isinstance(ps, str) else None,
+        "nodeResourceGroup": p.get("nodeResourceGroup"), "runningStatus": p.get("runningStatus"), "jobState": p.get("jobState"),
+        "instanceState": _dig(p, "instanceView", "state"), "autoPauseDelay": p.get("autoPauseDelay"), "minCapacity": p.get("minCapacity"),
+        "readScale": p.get("readScale"), "zoneRedundant": p.get("zoneRedundant"), "licenseType": p.get("licenseType"), "currentSku": p.get("currentSku"),
+        "serverFarmId": p.get("serverFarmId"), "elasticPoolId": p.get("elasticPoolId"), "hostingEnvironmentId": _dig(p, "hostingEnvironmentProfile", "id"),
+        "reserved": p.get("reserved"), "diskState": p.get("diskState"), "diskSizeGB": p.get("diskSizeGB"), "managedBy": body.get("managedBy"),
+        "ipConfigurationCount": len(p["ipConfigurations"]) if isinstance(p.get("ipConfigurations"), list) else None,
+        "hasIpConfiguration": p.get("ipConfiguration") is not None,
+        "publicIpAllocation": p.get("publicIPAllocationMethod"), "computeState": _dig(p, "properties", "state"), "computeType": p.get("computeType"),
+        "environmentId": p.get("environmentId"), "workloadProfileName": p.get("workloadProfileName"),
+        "workloadProfileCount": len(p["workloadProfiles"]) if isinstance(p.get("workloadProfiles"), list) else None,
+        "minReplicas": _dig(p, "template", "scale", "minReplicas"), "virtualHubId": _dig(p, "virtualHub", "id"),
+        "skuTier": sku.get("tier"), "skuName": sku.get("name"), "skuCapacity": sku.get("capacity"),
+        "offerType": p.get("databaseAccountOfferType"), "capabilities": p.get("capabilities"), "numberOfSites": p.get("numberOfSites"),
+        "maximumElasticWorkerCount": p.get("maximumElasticWorkerCount"), "perSiteScaling": p.get("perSiteScaling"),
+        "agentPoolCount": len(p["agentPoolProfiles"]) if isinstance(p.get("agentPoolProfiles"), list) else None,
+        "vmSize": _dig(p, "hardwareProfile", "vmSize"), "osType": _dig(p, "storageProfile", "osDisk", "osType"),
+    }
+    return {k: v for k, v in facts.items() if v not in (None, "", [], {})}
+
+
+def refresh_live(r: Resource, arm: ArmClient, log: Callable[[str], None] = lambda m: None) -> bool:
+    """Re-read one resource straight from ARM and persist its facts. Returns True on success."""
+    h = handler_for(r)
+    if not h.api:
+        return False
+    try:
+        params = {"$expand": "instanceView"} if r.type == "microsoft.compute/virtualmachines" else None
+        body = arm.get(r.id, h.api, params=params)
+    except ArmError as e:
+        log(f"Could not read live state of {r.short_name}: {e}")
+        return False
+    if not isinstance(body, dict):
+        return False
+    r.facts = extract_facts(body)
+    if isinstance(body.get("sku"), dict):
+        r.sku = body["sku"]
+    r.kind = body.get("kind") or r.kind
+    with db.connect() as c:
+        c.execute("UPDATE resources SET sku_json=?, kind=?, facts_json=?, fetched_at=? WHERE id=?",
+                  (json.dumps(r.sku) if r.sku else None, r.kind, json.dumps(r.facts), db.now_iso(), r.id))
+    return True
+
+
 # ---------------------------------------------------------------------- base handler
 
 class Handler:
@@ -1089,6 +1160,8 @@ def build_plan(action: str, resources: list[Resource], ctx: Context, arm: ArmCli
         h = handler_for(r)
         if h.category != CONTROLLABLE:
             continue
+        if arm is not None:
+            refresh_live(r, arm)
         ok, why = h.can_stop(r, ctx)
         state, detail = h.state(r, ctx)
         if arm is not None and (state == "unknown" or isinstance(h, ScaleSet)):
