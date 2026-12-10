@@ -77,6 +77,6 @@ Development: `make backend frontend` once, then `make dev` (backend on 8787 with
 ## Limits worth knowing
 
 * Cost Management data lags 8–24 hours; the last one or two days are still accruing. Some subscription offers (certain sponsorship/MSDN types) refuse the Cost Management API; those subscriptions show the error and no cost rather than an estimate.
-* Scaling an App Service plan to Free fails if an app on it uses features Free doesn't support (custom-domain TLS bindings, VNet integration, deployment slots). The job reports the error and the plan keeps billing; the apps are still stopped.
+* The Free tier refuses several features apps on a plan may use. Before scaling, CloudWatch switches off custom-domain TLS bindings, Always On, 64-bit workers, per-site worker counts above 1 and VNet integration on every app sharing the plan (also apps in other resource groups), removes custom hostname bindings only if Free still refuses them, saves all of it and puts it back on Start. DNS is never touched. The plan preview lists each change per app. Deployment slots are not handled: a plan whose apps have slots cannot be scaled to Free, the job reports the error and the plan keeps billing while the apps stay stopped.
 * Converting a Business Critical or Hyperscale SQL database is not attempted (Hyperscale) or involves a data copy that takes minutes (Business Critical). Databases in elastic pools cannot be paused.
 * Elastic Premium (Functions Premium) plans and App Service Environments have no zero-cost state short of deletion, and are reported as such.

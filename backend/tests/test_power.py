@@ -173,6 +173,7 @@ def test_app_service_plan_handles_custom_domain_tls(fake_arm):
     fake_arm.gets[plan_id] = {"location": "uksouth", "kind": "linux", "sku": {"name": "B1", "tier": "Basic", "size": "B1", "family": "B", "capacity": 1}, "properties": {"reserved": True}}
     fake_arm.gets[f"{plan_id}/sites"] = [listed_site]
     fake_arm.gets[momentum.id] = site_body
+    fake_arm.gets[f"{momentum.id}/config/web"] = {"properties": {"alwaysOn": True, "use32BitWorkerProcess": False, "numberOfWorkers": 1, "http20Enabled": True}}
     fake_arm.gets[f"{momentum.id}/hostnamebindings/momentum.example.com"] = {"properties": {"hostNameType": "Verified"}}
     fake_arm.fail_once[plan_id] = ArmError("HTTP 400: Cannot update the site with hostname 'momentum.example.com' because custom domains are not allowed", 400)
     saved = power.handler_for(plan).stop(plan, fake_arm, ctx, lambda m: None)
@@ -181,6 +182,9 @@ def test_app_service_plan_handles_custom_domain_tls(fake_arm):
     site_put = next(c[3] for c in fake_arm.calls if c[0] == "PUT" and c[1].endswith("/sites/m"))
     assert site_put["location"] == "uksouth" and site_put["tags"] == {"env": "prod"}
     assert verbs[1][0] == "PUT" and verbs[1][1].endswith("/serverfarms/rc-plan")        # first attempt, refused
+    cfg_patch = next(c[3] for c in fake_arm.calls if c[0] == "PATCH" and c[1].endswith("/config/web"))
+    assert cfg_patch == {"properties": {"alwaysOn": False, "use32BitWorkerProcess": True}}  # Free refuses Always On and 64-bit
+    assert saved["site_config"] == [{"site_id": momentum.id, "site_name": "m", "config": {"alwaysOn": True, "use32BitWorkerProcess": False}}]
     assert verbs[2][0] == "DELETE" and verbs[2][1].lower().endswith("/hostnamebindings/momentum.example.com")
     assert verbs[3][0] == "PUT" and verbs[3][1].endswith("/serverfarms/rc-plan") and verbs[3][2] is not None  # retry succeeds
     assert saved["tls"][0]["states"][0]["thumbprint"] == "ABC" and saved["removed_bindings"][0]["host"] == "momentum.example.com"
@@ -191,3 +195,32 @@ def test_app_service_plan_handles_custom_domain_tls(fake_arm):
     assert verbs[0][1].endswith("/serverfarms/rc-plan") and verbs[0][2]["sku"]["name"] == "B1"
     assert verbs[1][1].lower().endswith("/hostnamebindings/momentum.example.com") and verbs[1][2]["properties"]["siteName"] == "m"
     assert verbs[2][1].endswith("/sites/m") and verbs[2][2]["properties"]["hostNameSslStates"][0] == {"name": "momentum.example.com", "sslState": "SniEnabled", "thumbprint": "ABC", "toUpdate": True}
+    patches = [c for c in fake_arm.calls if c[0] == "PATCH"]
+    assert patches[0][1].endswith("/config/web") and patches[0][3] == {"properties": {"alwaysOn": True, "use32BitWorkerProcess": False}}
+
+
+def test_app_service_plan_warns_about_always_on_and_vnet(fake_arm):
+    db.init()
+    plan_id = f"{RG}/providers/Microsoft.Web/serverfarms/asp".lower()
+    plan = res("Microsoft.Web/serverfarms", "asp", sku={"name": "B1", "tier": "Basic", "capacity": 1}, kind="linux")
+    site = res("Microsoft.Web/sites", "party", {"state": "Running", "serverFarmId": plan_id, "alwaysOn": True,
+                                                 "virtualNetworkSubnetId": f"{RG}/providers/Microsoft.Network/virtualNetworks/v/subnets/apps"}, kind="app,linux")
+    ctx = Context({plan.id: plan, site.id: site})
+    w = " ".join(power.build_plan("stop", [plan, site], ctx)[-1].warnings)
+    assert "party: Always On will be switched off" in w and "VNet integration will be removed" in w and "32-bit" not in w
+
+    fake_arm.gets[plan_id] = {"location": "uksouth", "sku": {"name": "B1", "tier": "Basic"}, "properties": {}}
+    fake_arm.gets[f"{plan_id}/sites"] = [{"id": site.id, "name": "party", "properties": {"virtualNetworkSubnetId": site.facts["virtualNetworkSubnetId"]}}]
+    fake_arm.gets[site.id] = {"id": site.id, "name": "party", "location": "uksouth", "properties": {"virtualNetworkSubnetId": site.facts["virtualNetworkSubnetId"]}}
+    fake_arm.gets[f"{site.id}/config/web"] = {"properties": {"alwaysOn": True, "use32BitWorkerProcess": True}}
+    saved = power.handler_for(plan).stop(plan, fake_arm, ctx, lambda m: None)
+    order = [(c[0], c[1].split("/sites/")[-1]) for c in fake_arm.calls if c[0] in ("PATCH", "DELETE", "PUT")]
+    assert order == [("PATCH", "party/config/web"), ("DELETE", "party/networkConfig/virtualNetwork"), ("PUT", plan_id.split("/sites/")[-1])]
+    assert saved["vnet"][0]["subnet_id"].endswith("/subnets/apps") and saved["site_config"][0]["config"] == {"alwaysOn": True}
+
+    fake_arm.calls.clear()
+    power.handler_for(plan).start(plan, fake_arm, ctx, saved, lambda m: None)
+    order = [(c[0], c[1].split("/sites/")[-1], c[3]) for c in fake_arm.calls if c[0] in ("PATCH", "PUT")]
+    assert order[0][0] == "PUT" and order[0][2]["sku"]["name"] == "B1"
+    assert order[1][:2] == ("PUT", "party/networkConfig/virtualNetwork") and order[1][2]["properties"]["subnetResourceId"].endswith("/subnets/apps")
+    assert order[2][:2] == ("PATCH", "party/config/web") and order[2][2] == {"properties": {"alwaysOn": True}}

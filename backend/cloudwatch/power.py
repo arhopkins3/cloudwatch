@@ -165,6 +165,7 @@ def extract_facts(body: dict[str, Any]) -> dict[str, Any]:
         "agentPoolCount": len(p["agentPoolProfiles"]) if isinstance(p.get("agentPoolProfiles"), list) else None,
         "vmSize": _dig(p, "hardwareProfile", "vmSize"), "osType": _dig(p, "storageProfile", "osDisk", "osType"),
         "hostNames": p.get("hostNames"), "hostNameSslStates": p.get("hostNameSslStates"),
+        "virtualNetworkSubnetId": p.get("virtualNetworkSubnetId"),
     }
     return {k: v for k, v in facts.items() if v not in (None, "", [], {})}
 
@@ -183,6 +184,12 @@ def refresh_live(r: Resource, arm: ArmClient, log: Callable[[str], None] = lambd
     if not isinstance(body, dict):
         return False
     r.facts = extract_facts(body)
+    if r.type == "microsoft.web/sites":
+        try:
+            cfg = arm.get(f"{r.id}/config/web", h.api)
+            r.facts.update(_site_config_facts((cfg or {}).get("properties") or {}))
+        except ArmError as e:
+            log(f"Could not read site configuration of {r.short_name}: {e}")
     if isinstance(body.get("sku"), dict):
         r.sku = body["sku"]
     r.kind = body.get("kind") or r.kind
@@ -386,6 +393,26 @@ def _custom_hostnames(site_facts: dict[str, Any]) -> list[str]:
     return [h for h in (site_facts.get("hostNames") or []) if isinstance(h, str) and not h.endswith(".azurewebsites.net")]
 
 
+SITE_CONFIG_KEYS = ("alwaysOn", "use32BitWorkerProcess", "numberOfWorkers")
+
+
+def _site_config_facts(cfg_props: dict[str, Any]) -> dict[str, Any]:
+    return {k: cfg_props.get(k) for k in SITE_CONFIG_KEYS if cfg_props.get(k) is not None}
+
+
+def _free_tier_config_changes(site_facts: dict[str, Any]) -> dict[str, Any]:
+    """Site configuration the Free tier refuses, with the value it needs: {setting: new value}."""
+    changes: dict[str, Any] = {}
+    if site_facts.get("alwaysOn") is True:
+        changes["alwaysOn"] = False
+    if site_facts.get("use32BitWorkerProcess") is False:
+        changes["use32BitWorkerProcess"] = True
+    workers = site_facts.get("numberOfWorkers")
+    if isinstance(workers, int) and workers > 1:
+        changes["numberOfWorkers"] = 1
+    return changes
+
+
 def _plan_tier(r: Resource) -> str:
     return str(r.sku.get("tier") or r.facts.get("skuTier") or "").lower()
 
@@ -436,6 +463,15 @@ class AppServicePlan(Handler):
                 out.append(f"{site.short_name}: TLS on {', '.join(h['name'] for h in tls)} will be switched off (Free tier refuses it); re-enabled on start")
             if custom:
                 out.append(f"{site.short_name}: if the Free tier also refuses custom domains, the binding for {', '.join(custom)} is removed and re-added on start (DNS untouched)")
+            cfg = _free_tier_config_changes(site.facts)
+            if "alwaysOn" in cfg:
+                out.append(f"{site.short_name}: Always On will be switched off (Free tier refuses it); switched back on at start")
+            if "use32BitWorkerProcess" in cfg:
+                out.append(f"{site.short_name}: worker process switches to 32-bit (Free tier refuses 64-bit); 64-bit restored on start")
+            if "numberOfWorkers" in cfg:
+                out.append(f"{site.short_name}: per-site worker count drops to 1; restored on start")
+            if site.facts.get("virtualNetworkSubnetId"):
+                out.append(f"{site.short_name}: VNet integration will be removed (Free tier refuses it); re-added to the same subnet on start")
             if ctx.scope_rgs and site.rg_id not in ctx.scope_rgs:
                 out.append(f"{site.short_name} (resource group {site.rg_name}) shares this plan but is outside this scope: it stays running on the Free tier (60 CPU-min/day quota)")
         return out
@@ -476,7 +512,7 @@ class AppServicePlan(Handler):
         saved: dict[str, Any] = {
             "sku": current.get("sku"),
             "properties": {k: props.get(k) for k in ("perSiteScaling", "elasticScaleEnabled", "maximumElasticWorkerCount", "zoneRedundant")},
-            "tls": [], "removed_bindings": [],
+            "tls": [], "removed_bindings": [], "site_config": [], "vnet": [],
         }
         log(f"Saving current SKU {saved['sku']} for {r.short_name}")
         # The plan's site list omits location/tags, which a site PUT needs: fetch each site in full.
@@ -488,6 +524,24 @@ class AppServicePlan(Handler):
                 log(f"Disabling TLS on {site['name']}: {', '.join(t['name'] for t in tls)} (saved for restore)")
                 self._set_ssl(arm, site, [{"name": t["name"], "sslState": "Disabled", "thumbprint": None} for t in tls], log)
                 saved["tls"].append({"site_id": site["id"], "location": site["location"], "tags": site.get("tags") or {}, "states": tls})
+        # 1b. switch off site settings the Free tier refuses (Always On, 64-bit workers, >1 worker) and VNet integration
+        for site in sites:
+            try:
+                cfg = arm.get(f"{site['id']}/config/web", self.api)
+                facts = _site_config_facts((cfg or {}).get("properties") or {})
+                changes = _free_tier_config_changes(facts)
+                if changes:
+                    log(f"Changing configuration of {site['name']} for the Free tier: {', '.join(f'{k}={v}' for k, v in changes.items())} (saved for restore)")
+                    arm.patch(f"{site['id']}/config/web", self.api, {"properties": changes})
+                    saved["site_config"].append({"site_id": site["id"], "site_name": site["name"], "config": {k: facts.get(k) for k in changes}})
+                subnet = (site.get("properties") or {}).get("virtualNetworkSubnetId")
+                if subnet:
+                    log(f"Removing VNet integration of {site['name']} (subnet {subnet.rsplit('/', 1)[-1]}; saved for restore)")
+                    arm.request("DELETE", f"{site['id']}/networkConfig/virtualNetwork", self.api)
+                    saved["vnet"].append({"site_id": site["id"], "site_name": site["name"], "subnet_id": subnet})
+            except ArmError:
+                self._restore_bindings(arm, saved, log)
+                raise
         body = self._put_body(current, dict(self.FREE_SKU), {"perSiteScaling": False, "elasticScaleEnabled": False,
                                                             "maximumElasticWorkerCount": 1, "zoneRedundant": False})
         log("Scaling plan to F1 (Free)")
@@ -516,6 +570,19 @@ class AppServicePlan(Handler):
         return saved
 
     def _restore_bindings(self, arm, saved: dict[str, Any], log):
+        for v in saved.get("vnet") or []:
+            try:
+                log(f"Re-adding VNet integration of {v['site_name']}")
+                arm.put(f"{v['site_id']}/networkConfig/virtualNetwork", self.api,
+                        {"properties": {"subnetResourceId": v["subnet_id"], "swiftSupported": True}})
+            except ArmError as e:
+                log(f"Could not re-add VNet integration of {v['site_name']}: {e}")
+        for sc in saved.get("site_config") or []:
+            try:
+                log(f"Restoring configuration of {sc['site_name']}: {', '.join(f'{k}={v}' for k, v in sc['config'].items())}")
+                arm.patch(f"{sc['site_id']}/config/web", self.api, {"properties": sc["config"]})
+            except ArmError as e:
+                log(f"Could not restore configuration of {sc['site_name']}: {e}")
         for b in saved.get("removed_bindings") or []:
             try:
                 log(f"Re-adding hostname {b['host']} to {b['site_name']}")
